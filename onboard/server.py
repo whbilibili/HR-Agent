@@ -1,11 +1,14 @@
 import argparse
+from collections import Counter
 from contextlib import closing
+import csv
 import errno
 import hashlib
 import hmac
 from html import escape
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -22,9 +25,10 @@ SESSION_AGE = 7 * 24 * 60 * 60
 COOKIE = 'onboard_session'
 SYSTEM_ADMIN = 'system_admin'
 EMPLOYEE = 'employee'
+HR_ADMIN = 'hr_admin'
 ROLE_NAMES = {
     EMPLOYEE: '员工',
-    'hr_admin': 'HR 管理员',
+    HR_ADMIN: 'HR 管理员',
     'product_ops': '产品运营',
     SYSTEM_ADMIN: '系统管理员',
 }
@@ -32,14 +36,30 @@ PORTALS = {
     'employee': ('/employee', {EMPLOYEE}),
     'admin': ('/admin', ROLE_NAMES.keys() - {EMPLOYEE}),
 }
-PORTAL_ROLES = {path: roles for path, roles in PORTALS.values()}
+EMPLOYEE_MANAGERS = {HR_ADMIN, SYSTEM_ADMIN}
+EMPLOYEE_PAGE = '/admin/employees'
+ORGANIZATION_PAGE = '/organization'
+PAGE_ROLES = {path: roles for path, roles in PORTALS.values()}
+PAGE_ROLES[EMPLOYEE_PAGE] = EMPLOYEE_MANAGERS
+PAGE_ROLES[ORGANIZATION_PAGE] = ROLE_NAMES.keys()
 ROLE_HOME = {role: path for path, roles in PORTALS.values() for role in roles}
+UNASSIGNED_DEPARTMENT = '未分配部门'
+EXAMPLE_DEPARTMENTS = ('产品部', '技术部', '销售部', '财务部', '人力资源部')
+IMPORT_COLUMNS = ('姓名', '员工编号', '部门', '角色')
+IMPORT_LIMIT = 1024 * 1024
+IMPORT_ROW_LIMIT = 1000
+IMPORT_KEY = secrets.token_bytes(32)
+IMPORT_TEMPLATE = '/api/employees/import/template'
+IMPORT_PREVIEW = '/api/employees/import/preview'
+IMPORT_CONFIRM = '/api/employees/import/confirm'
 LOGIN_ERROR = '账号或密码不正确，请重试。'
 ACCOUNT_DISABLED = '你的账号已停用，请联系公司 HR 或系统管理员处理。'
 ASSETS = {
     '/': ('index.html', 'text/html'),
     '/styles.css': ('styles.css', 'text/css'),
     '/app.js': ('app.js', 'text/javascript'),
+    '/vendor/bootstrap/bootstrap.min.css': ('vendor/bootstrap/bootstrap.min.css', 'text/css'),
+    '/vendor/bootstrap/bootstrap.bundle.min.js': ('vendor/bootstrap/bootstrap.bundle.min.js', 'text/javascript'),
 }
 
 
@@ -87,6 +107,20 @@ def initialize(database):
             """, (int(time.time()),))
             db.execute('DROP TABLE sessions')
             db.execute('DROP TABLE administrator')
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS departments (
+                name TEXT PRIMARY KEY NOT NULL,
+                example INTEGER NOT NULL DEFAULT 0 CHECK (example IN (0, 1))
+            )
+        """)
+        db.execute("""
+            INSERT OR IGNORE INTO departments (name)
+            SELECT DISTINCT department FROM accounts WHERE department != ?
+        """, (UNASSIGNED_DEPARTMENT,))
+        db.executemany(
+            'INSERT OR IGNORE INTO departments (name, example) VALUES (?, 1)',
+            [(name,) for name in EXAMPLE_DEPARTMENTS],
+        )
 
 
 def password_hash(password, salt):
@@ -124,6 +158,7 @@ def public_user(row):
         'role': ROLE_NAMES[row['role']],
         'enabled': bool(row['enabled']),
         'home': ROLE_HOME[row['role']],
+        'canManageEmployees': row['role'] in EMPLOYEE_MANAGERS,
     }
 
 
@@ -144,7 +179,22 @@ def new_credentials(password):
     return salt, password_hash(password, salt)
 
 
-def create_account(db, name, account, department, role, password):
+def employee_profile(form):
+    name = form.get('name', '').strip()
+    department = form.get('department', '').strip()
+    if not name or len(name) > 60:
+        raise RequestError(400, '请填写姓名，最多 60 字。')
+    if not department or len(department) > 80:
+        raise RequestError(400, '请选择或填写部门，最多 80 字。')
+    return name, department
+
+
+def remember_department(db, department):
+    if department != UNASSIGNED_DEPARTMENT:
+        db.execute('INSERT OR IGNORE INTO departments (name) VALUES (?)', (department,))
+
+
+def create_account(db, name, account, department, role, password, *, enabled=True):
     name, account, department = name.strip(), account.strip(), department.strip()
     if not name or not account or len(name) > 60 or len(account) > 80:
         raise RequestError(400, '请填写姓名和登录账号。姓名最多 60 字，账号最多 80 字。')
@@ -153,21 +203,103 @@ def create_account(db, name, account, department, role, password):
     if db.execute('SELECT 1 FROM accounts WHERE account = ?', (account,)).fetchone():
         raise RequestError(409, '这个登录账号已存在。')
     salt, digest = new_credentials(password)
+    department = department or UNASSIGNED_DEPARTMENT
     cursor = db.execute("""
-        INSERT INTO accounts (name, account, department, role, salt, password_hash)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (name, account, department or '未分配部门', role, salt, digest))
+        INSERT INTO accounts (name, account, department, role, enabled, salt, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (name, account, department, role, enabled, salt, digest))
+    remember_department(db, department)
     return db.execute('SELECT * FROM accounts WHERE id = ?', (cursor.lastrowid,)).fetchone()
 
 
+def update_account_access(db, user, enabled, password=''):
+    if password:
+        salt, digest = new_credentials(password)
+        db.execute('UPDATE accounts SET salt = ?, password_hash = ? WHERE id = ?', (salt, digest, user['id']))
+    if enabled and (password or not user['enabled']):
+        db.execute('DELETE FROM account_sessions WHERE account_id = ?', (user['id'],))
+    db.execute('UPDATE accounts SET enabled = ? WHERE id = ?', (enabled, user['id']))
+
+
+def staff_roles(actor):
+    if actor['role'] == SYSTEM_ADMIN:
+        return ROLE_NAMES
+    return {EMPLOYEE: ROLE_NAMES[EMPLOYEE]}
+
+
+def read_employee_rows(content):
+    try:
+        text = content.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        try:
+            text = content.decode('gb18030')
+        except UnicodeDecodeError:
+            raise RequestError(400, '无法读取文件，请另存为 CSV 后重试。') from None
+
+    reader = csv.reader(StringIO(text, newline=''), strict=True)
+    rows = []
+    try:
+        headers = [label.strip() for label in next(reader, [])]
+        if len(headers) != len(IMPORT_COLUMNS) or set(headers) != set(IMPORT_COLUMNS):
+            raise RequestError(400, '表头应包含姓名、员工编号、部门、角色，请使用下载的模板。')
+        fields = ('name', 'account', 'department', 'role')
+        columns = dict(zip(IMPORT_COLUMNS, fields))
+        line_number = reader.line_num + 1
+        for cells in reader:
+            values = [cell.strip() for cell in cells]
+            if any(values):
+                row = dict.fromkeys(fields, '')
+                row.update((columns[header], value) for header, value in zip(headers, values))
+                row['line'] = line_number
+                row['errors'] = [] if len(values) == len(headers) else ['列数与表头不一致。']
+                rows.append(row)
+                if len(rows) > IMPORT_ROW_LIMIT:
+                    raise RequestError(400, f'每次最多导入 {IMPORT_ROW_LIMIT} 行，请拆分文件。')
+            line_number = reader.line_num + 1
+    except csv.Error:
+        raise RequestError(400, 'CSV 格式有误，请检查引号和分隔符后重试。') from None
+    if not rows:
+        raise RequestError(400, '表格里没有员工记录。')
+    return rows
+
+
+def validate_employee_rows(db, actor, rows):
+    role_codes = {label: code for code, label in ROLE_NAMES.items()}
+    allowed_roles = staff_roles(actor)
+    existing = {record['account'] for record in db.execute('SELECT account FROM accounts')}
+    counts = Counter(row['account'] for row in rows)
+    for row in rows:
+        errors = row['errors']
+        for field, label, maximum in [('name', '姓名', 60), ('account', '员工编号', 80), ('department', '部门', 80)]:
+            value = row[field]
+            if not value:
+                errors.append(f'{label}为空。')
+            elif len(value) > maximum or any(character in value for character in '\r\n\x00'):
+                errors.append(f'{label}最多 {maximum} 字，且须为单行文本。')
+        if row['account']:
+            if counts[row['account']] > 1:
+                errors.append('员工编号在表格内重复。')
+            if row['account'] in existing:
+                errors.append('员工编号已存在。')
+        role = role_codes.get(row['role'])
+        if role is None:
+            errors.append('角色不合法，请填写角色的中文名称。')
+        elif role not in allowed_roles:
+            errors.append('你没有权限导入该角色。')
+        row['roleCode'] = role
+    return rows
+
+
 class OnboardHandler(BaseHTTPRequestHandler):
-    def send_data(self, data, content_type, status=200, cookie=None):
+    def send_data(self, data, content_type, status=200, cookie=None, attachment=None):
         self.send_response(status)
         self.send_header('Content-Type', f'{content_type}; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        if attachment:
+            self.send_header('Content-Disposition', f'attachment; filename="{attachment}"')
         if cookie is not None:
             max_age = SESSION_AGE if cookie else 0
             self.send_header('Set-Cookie', f'{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}')
@@ -211,9 +343,9 @@ class OnboardHandler(BaseHTTPRequestHandler):
         path = self.path.partition('?')[0]
         try:
             self.check_host()
-            if path in PORTAL_ROLES:
+            if path in PAGE_ROLES:
                 with closing(connect(self.server.database)) as db:
-                    self.require_user(db, PORTAL_ROLES[path])
+                    self.require_user(db, PAGE_ROLES[path])
                 path = '/'
             if path in ASSETS:
                 filename, content_type = ASSETS[path]
@@ -226,19 +358,33 @@ class OnboardHandler(BaseHTTPRequestHandler):
                         'user': public_user(user) if user and user['enabled'] else None,
                     }
                 self.send_json(state)
+            elif path == '/api/employees':
+                with closing(connect(self.server.database)) as db:
+                    self.send_json(self.list_employees(db))
+            elif path == '/api/organization':
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db)
+                    self.send_json(self.list_organization(db))
+            elif path == IMPORT_TEMPLATE:
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db, EMPLOYEE_MANAGERS)
+                content = (','.join(IMPORT_COLUMNS) + '\r\n').encode('utf-8-sig')
+                self.send_data(content, 'text/csv', attachment='employee-import-template.csv')
             elif path == '/api/health':
                 self.send_json({'app': 'onboard'})
             else:
                 self.send_json({'error': '没有找到这个页面。'}, 404)
         except RequestError as error:
-            if path in PORTAL_ROLES:
+            if path in PAGE_ROLES:
                 markup = f"""<!doctype html>
                 <html lang="zh-CN"><head><meta charset="UTF-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
-                <title>无法访问 · 初见 ONBOARD</title><link rel="stylesheet" href="/styles.css"></head>
+                <title>无法访问 · 初见 ONBOARD</title>
+                <link rel="stylesheet" href="/vendor/bootstrap/bootstrap.min.css">
+                <link rel="stylesheet" href="/styles.css"></head>
                 <body><main class="setup-shell"><div class="setup-card">
                 <h1>无法访问</h1><p>{escape(str(error))}</p>
-                <a class="secondary-button" href="/">返回首页</a>
+                <a class="btn btn-outline-secondary" href="/">返回首页</a>
                 </div></main></body></html>"""
                 self.send_data(markup.encode(), 'text/html', error.status)
             else:
@@ -264,6 +410,9 @@ class OnboardHandler(BaseHTTPRequestHandler):
             self.check_host()
             if self.headers.get('Origin') != f'http://{self.server.host}':
                 raise RequestError(403, '请在初见 Onboard 页面内操作。')
+            if self.path in (IMPORT_PREVIEW, IMPORT_CONFIRM):
+                self.import_employees()
+                return
             form = self.read_form()
             with closing(connect(self.server.database)) as db, db:
                 db.execute('BEGIN IMMEDIATE')
@@ -275,7 +424,49 @@ class OnboardHandler(BaseHTTPRequestHandler):
             self.log_error('数据库操作失败')
             self.send_json({'error': '暂时无法保存，请稍后重试。'}, 500)
 
+    def import_employees(self):
+        confirming = self.path == IMPORT_CONFIRM
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if length <= 0 or self.headers.get_content_type() != 'text/csv':
+            raise RequestError(400, '请选择一个 CSV 文件。')
+        if length > IMPORT_LIMIT:
+            raise RequestError(413, '文件超过 1 MB，请拆分后上传。')
+
+        with closing(connect(self.server.database)) as db, db:
+            actor = self.require_user(db, EMPLOYEE_MANAGERS)
+            content = self.rfile.read(length)
+            if len(content) != length:
+                raise RequestError(400, '文件上传不完整，请重新上传。')
+            token = hmac.digest(IMPORT_KEY, actor['session_digest'] + content, 'sha256').hex()
+            if confirming:
+                submitted = self.headers.get('X-Onboard-Import-Preview', '').encode('latin-1')
+                if not hmac.compare_digest(token.encode('ascii'), submitted):
+                    raise RequestError(400, '请先重新预览此文件，再确认导入。')
+                db.execute('BEGIN IMMEDIATE')
+                actor = self.require_user(db, EMPLOYEE_MANAGERS)
+            rows = validate_employee_rows(db, actor, read_employee_rows(content))
+            passed = sum(not row['errors'] for row in rows)
+            if confirming:
+                for row in rows:
+                    if not row['errors']:
+                        create_account(db, row['name'], row['account'], row['department'], row['roleCode'],
+                                       secrets.token_urlsafe(24), enabled=False)
+                result = {'imported': passed, 'skipped': len(rows) - passed}
+            else:
+                result = {'previewToken': token, 'passed': passed, 'failed': len(rows) - passed}
+        self.send_json({**result, 'rows': rows})
+
     def update_account(self, db, form):
+        if self.path in ('/api/employees', '/api/employees/edit'):
+            return self.save_employee(db, form), None
+        if self.path == '/api/organization/departments':
+            self.require_user(db, EMPLOYEE_MANAGERS)
+            self.create_department(db, form.get('name', '').strip())
+            return {}, None
+
         password = form.get('password', '')
         if self.path == '/api/setup':
             if has_accounts(db):
@@ -308,6 +499,78 @@ class OnboardHandler(BaseHTTPRequestHandler):
             return {}, create_session(db, user['id'])
 
         raise RequestError(404, '没有找到这个操作。')
+
+    def list_organization(self, db):
+        departments = {
+            row['name']: {**dict(row), 'members': []}
+            for row in db.execute('SELECT name, example FROM departments ORDER BY name')
+        }
+        members = db.execute('SELECT name, department FROM accounts WHERE enabled = 1 ORDER BY name COLLATE NOCASE, id')
+        for member in members:
+            department = member['department'] or UNASSIGNED_DEPARTMENT
+            group = departments.setdefault(department, {'name': department, 'example': 0, 'members': []})
+            group['members'].append(member['name'])
+        return {'departments': list(departments.values())}
+
+    def create_department(self, db, name):
+        if not name or len(name) > 80 or any(character in name for character in '\r\n\x00'):
+            raise RequestError(400, '请填写部门名称，最多 80 字，且须为单行文本。')
+        if name == UNASSIGNED_DEPARTMENT or db.execute('SELECT 1 FROM departments WHERE name = ?', (name,)).fetchone():
+            raise RequestError(409, '这个部门名称已存在。')
+        remember_department(db, name)
+
+    def list_employees(self, db):
+        actor = self.require_user(db, EMPLOYEE_MANAGERS)
+        roles = staff_roles(actor)
+        placeholders = ', '.join('?' for role in roles)
+        employees = db.execute(f"""
+            SELECT id, name, account, department, role, enabled
+            FROM accounts WHERE role IN ({placeholders})
+            ORDER BY name COLLATE NOCASE, account COLLATE NOCASE
+        """, tuple(roles))
+        departments = db.execute('SELECT name, example FROM departments ORDER BY name')
+        return {
+            'employees': [
+                {**dict(row), 'id': str(row['id']), 'role': ROLE_NAMES[row['role']], 'enabled': bool(row['enabled'])}
+                for row in employees
+            ],
+            'departments': [dict(row) for row in departments],
+            'roles': roles,
+        }
+
+    def save_employee(self, db, form):
+        actor = self.require_user(db, EMPLOYEE_MANAGERS)
+        roles = staff_roles(actor)
+        password = form.get('password', '')
+        if self.path == '/api/employees':
+            role = form.get('role', '')
+            if role not in roles:
+                raise RequestError(403, '你没有权限新增该角色。')
+            name, department = employee_profile(form)
+            account = form.get('account', '').strip()
+            if not account or len(account) > 80:
+                raise RequestError(400, '请填写员工编号，最多 80 字。')
+            create_account(db, name, account, department, role, password)
+            return {}
+
+        target = db.execute('SELECT id, role, enabled FROM accounts WHERE id = ?', (form.get('id', ''),)).fetchone()
+        if target is None or target['role'] not in roles:
+            raise RequestError(404, '没有找到可编辑的员工。')
+        if 'account' in form or 'role' in form:
+            raise RequestError(400, '员工编号和角色不能修改。')
+        name, department = employee_profile(form)
+        status = form.get('enabled')
+        if status not in ('true', 'false'):
+            raise RequestError(400, '请选择账号状态。')
+        enabled = status == 'true'
+        update_account_access(db, target, enabled, password)
+        db.execute('UPDATE accounts SET name = ?, department = ? WHERE id = ?', (name, department, target['id']))
+        remember_department(db, department)
+        if target['id'] != actor['id']:
+            return {}
+        if not enabled or password:
+            return {'sessionEnded': True}
+        return {'user': public_user(db.execute('SELECT * FROM accounts WHERE id = ?', (actor['id'],)).fetchone())}
 
 
 def open_browser(url):

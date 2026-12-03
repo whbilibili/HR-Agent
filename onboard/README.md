@@ -19,3 +19,9 @@ python3.12 manage_accounts.py enable demo-employee
 ```
 
 角色参数可用 `employee`（员工）、`hr_admin`（HR 管理员）、`product_ops`（产品运营）、`system_admin`（系统管理员）。停用会结束该账号现有的登录会话。
+
+## 界面规范
+
+界面使用项目内的 Bootstrap 5.3.8。新增页面复用同一套按钮、表单、卡片、表格、状态标签和弹窗。深蓝主色、浅色背景、边框及键盘焦点颜色由 `styles.css` 的主题变量统一设置。每个页面优先标出一个主要操作，状态同时使用颜色和文字。
+
+Bootstrap 发布文件和 MIT 许可位于 `vendor/bootstrap/`。双击启动后即可在本机加载组件。

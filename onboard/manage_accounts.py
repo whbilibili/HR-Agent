@@ -4,7 +4,7 @@ from getpass import getpass
 from pathlib import Path
 import sqlite3
 
-from server import ROLE_NAMES, ROOT, RequestError, connect, create_account, has_accounts, initialize
+from server import ROLE_NAMES, ROOT, RequestError, connect, create_account, has_accounts, initialize, update_account_access
 
 
 def main():
@@ -46,9 +46,7 @@ def main():
                     ).fetchone()
                     if user is None:
                         raise SystemExit('没有找到这个登录账号。')
-                    db.execute('UPDATE accounts SET enabled = ? WHERE id = ?', (enabled, user['id']))
-                    if enabled and not user['enabled']:
-                        db.execute('DELETE FROM account_sessions WHERE account_id = ?', (user['id'],))
+                    update_account_access(db, user, enabled)
                 print('账号已启用。' if enabled else '账号已停用。')
     except RequestError as error:
         raise SystemExit(str(error)) from None
