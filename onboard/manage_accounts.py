@@ -41,11 +41,13 @@ def main():
                 enabled = args.command == 'enable'
                 with db:
                     db.execute('BEGIN IMMEDIATE')
-                    user = db.execute('SELECT id FROM accounts WHERE account = ?', (args.account.strip(),)).fetchone()
+                    user = db.execute(
+                        'SELECT id, enabled FROM accounts WHERE account = ?', (args.account.strip(),)
+                    ).fetchone()
                     if user is None:
                         raise SystemExit('没有找到这个登录账号。')
                     db.execute('UPDATE accounts SET enabled = ? WHERE id = ?', (enabled, user['id']))
-                    if not enabled:
+                    if enabled and not user['enabled']:
                         db.execute('DELETE FROM account_sessions WHERE account_id = ?', (user['id'],))
                 print('账号已启用。' if enabled else '账号已停用。')
     except RequestError as error:

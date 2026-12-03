@@ -35,6 +35,7 @@ PORTALS = {
 PORTAL_ROLES = {path: roles for path, roles in PORTALS.values()}
 ROLE_HOME = {role: path for path, roles in PORTALS.values() for role in roles}
 LOGIN_ERROR = '账号或密码不正确，请重试。'
+ACCOUNT_DISABLED = '你的账号已停用，请联系公司 HR 或系统管理员处理。'
 ASSETS = {
     '/': ('index.html', 'text/html'),
     '/styles.css': ('styles.css', 'text/css'),
@@ -191,7 +192,7 @@ class OnboardHandler(BaseHTTPRequestHandler):
             SELECT accounts.*, account_sessions.digest AS session_digest
             FROM account_sessions
             JOIN accounts ON accounts.id = account_sessions.account_id
-            WHERE account_sessions.digest = ? AND expires_at > ? AND accounts.enabled = 1
+            WHERE account_sessions.digest = ? AND expires_at > ?
             """,
             (digest, int(time.time())),
         ).fetchone()
@@ -200,6 +201,8 @@ class OnboardHandler(BaseHTTPRequestHandler):
         user = self.get_session(db)
         if user is None:
             raise RequestError(401, '请先登录。')
+        if not user['enabled']:
+            raise RequestError(403, ACCOUNT_DISABLED)
         if roles is not None and user['role'] not in roles:
             raise RequestError(403, '你的账号没有访问权限。')
         return user
@@ -218,7 +221,10 @@ class OnboardHandler(BaseHTTPRequestHandler):
             elif path == '/api/state':
                 with closing(connect(self.server.database)) as db:
                     user = self.get_session(db)
-                    state = {'initialized': has_accounts(db), 'user': public_user(user) if user else None}
+                    state = {
+                        'initialized': has_accounts(db),
+                        'user': public_user(user) if user and user['enabled'] else None,
+                    }
                 self.send_json(state)
             elif path == '/api/health':
                 self.send_json({'app': 'onboard'})
@@ -280,8 +286,10 @@ class OnboardHandler(BaseHTTPRequestHandler):
         if self.path == '/api/login':
             mode = PORTALS.get(form.get('mode', 'admin'))
             user = db.execute('SELECT * FROM accounts WHERE account = ?', (form.get('account', '').strip(),)).fetchone()
-            if not password_matches(user, password) or not user['enabled'] or not mode or user['role'] not in mode[1]:
+            if not password_matches(user, password) or not mode or user['role'] not in mode[1]:
                 raise RequestError(401, LOGIN_ERROR)
+            if not user['enabled']:
+                raise RequestError(403, ACCOUNT_DISABLED)
             return {'user': public_user(user)}, create_session(db, user['id'])
 
         if self.path == '/api/logout':
