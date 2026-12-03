@@ -12,12 +12,17 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import subprocess
 import time
 from urllib.error import URLError
+from urllib.parse import quote
 from urllib.request import urlopen
+
+import policies
+import leave
 
 ROOT = Path(__file__).resolve().parent
 ADDRESS = '127.0.0.1'
@@ -39,9 +44,19 @@ PORTALS = {
 EMPLOYEE_MANAGERS = {HR_ADMIN, SYSTEM_ADMIN}
 EMPLOYEE_PAGE = '/admin/employees'
 ORGANIZATION_PAGE = '/organization'
+POLICY_PAGE = '/admin/policies'
+POLICY_CENTER_PAGE = '/employee/policies'
+LEAVE_PAGE = '/admin/leave'
+LEAVE_HISTORY_PATH = re.compile(r'/api/leave/history/([1-9][0-9]{0,17})/([0-9]{4})')
+POLICY_ROLES = {HR_ADMIN, SYSTEM_ADMIN}
+POLICY_ITEM_PATH = re.compile(r'/api/policies/([1-9][0-9]{0,17})(?:/(original|retry|publish|archive))?')
+POLICY_CENTER_ITEM_PATH = re.compile(r'/api/policy-center/([1-9][0-9]{0,17})(?:/(original))?')
 PAGE_ROLES = {path: roles for path, roles in PORTALS.values()}
 PAGE_ROLES[EMPLOYEE_PAGE] = EMPLOYEE_MANAGERS
 PAGE_ROLES[ORGANIZATION_PAGE] = ROLE_NAMES.keys()
+PAGE_ROLES[POLICY_PAGE] = POLICY_ROLES
+PAGE_ROLES[POLICY_CENTER_PAGE] = {EMPLOYEE}
+PAGE_ROLES[LEAVE_PAGE] = EMPLOYEE_MANAGERS
 ROLE_HOME = {role: path for path, roles in PORTALS.values() for role in roles}
 UNASSIGNED_DEPARTMENT = '未分配部门'
 EXAMPLE_DEPARTMENTS = ('产品部', '技术部', '销售部', '财务部', '人力资源部')
@@ -58,6 +73,9 @@ ASSETS = {
     '/': ('index.html', 'text/html'),
     '/styles.css': ('styles.css', 'text/css'),
     '/app.js': ('app.js', 'text/javascript'),
+    '/policy-library.js': ('policy-library.js', 'text/javascript'),
+    '/policy-center.js': ('policy-center.js', 'text/javascript'),
+    '/leave-management.js': ('leave-management.js', 'text/javascript'),
     '/vendor/bootstrap/bootstrap.min.css': ('vendor/bootstrap/bootstrap.min.css', 'text/css'),
     '/vendor/bootstrap/bootstrap.bundle.min.js': ('vendor/bootstrap/bootstrap.bundle.min.js', 'text/javascript'),
 }
@@ -121,6 +139,8 @@ def initialize(database):
             'INSERT OR IGNORE INTO departments (name, example) VALUES (?, 1)',
             [(name,) for name in EXAMPLE_DEPARTMENTS],
         )
+        policies.initialize(db)
+        leave.initialize(db)
 
 
 def password_hash(password, salt):
@@ -159,6 +179,8 @@ def public_user(row):
         'enabled': bool(row['enabled']),
         'home': ROLE_HOME[row['role']],
         'canManageEmployees': row['role'] in EMPLOYEE_MANAGERS,
+        'canManagePolicies': row['role'] in POLICY_ROLES,
+        'canManageLeave': row['role'] in EMPLOYEE_MANAGERS,
     }
 
 
@@ -299,7 +321,7 @@ class OnboardHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if attachment:
-            self.send_header('Content-Disposition', f'attachment; filename="{attachment}"')
+            self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(attachment, safe='')}")
         if cookie is not None:
             max_age = SESSION_AGE if cookie else 0
             self.send_header('Set-Cookie', f'{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}')
@@ -365,6 +387,33 @@ class OnboardHandler(BaseHTTPRequestHandler):
                 with closing(connect(self.server.database)) as db:
                     self.require_user(db)
                     self.send_json(self.list_organization(db))
+            elif path == '/api/policies':
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db, POLICY_ROLES)
+                    self.send_json(policies.index(db))
+            elif path == '/api/policy-center':
+                with closing(connect(self.server.database)) as db, db:
+                    db.execute('BEGIN')
+                    user = self.require_user(db, {EMPLOYEE})
+                    index = {'documents': policies.visible_policies(db, user['department']), 'categories': policies.CATEGORIES}
+                self.send_json(index)
+            elif path == '/api/leave':
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db, EMPLOYEE_MANAGERS)
+                    self.send_json(leave.index(db))
+            elif match := LEAVE_HISTORY_PATH.fullmatch(path):
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db, EMPLOYEE_MANAGERS)
+                    self.send_json(leave.history(db, int(match[1]), leave.read_year(match[2])))
+            elif path == '/api/leave/import/template':
+                with closing(connect(self.server.database)) as db:
+                    self.require_user(db, EMPLOYEE_MANAGERS)
+                content = (','.join(leave.IMPORT_COLUMNS) + '\r\n').encode('utf-8-sig')
+                self.send_data(content, 'text/csv', attachment='leave-balance-template.csv')
+            elif match := POLICY_CENTER_ITEM_PATH.fullmatch(path):
+                self.get_policy(int(match[1]), match[2], employee_center=True)
+            elif match := POLICY_ITEM_PATH.fullmatch(path):
+                self.get_policy(int(match[1]), match[2])
             elif path == IMPORT_TEMPLATE:
                 with closing(connect(self.server.database)) as db:
                     self.require_user(db, EMPLOYEE_MANAGERS)
@@ -374,7 +423,7 @@ class OnboardHandler(BaseHTTPRequestHandler):
                 self.send_json({'app': 'onboard'})
             else:
                 self.send_json({'error': '没有找到这个页面。'}, 404)
-        except RequestError as error:
+        except (RequestError, policies.PolicyError, leave.LeaveError) as error:
             if path in PAGE_ROLES:
                 markup = f"""<!doctype html>
                 <html lang="zh-CN"><head><meta charset="UTF-8">
@@ -413,16 +462,79 @@ class OnboardHandler(BaseHTTPRequestHandler):
             if self.path in (IMPORT_PREVIEW, IMPORT_CONFIRM):
                 self.import_employees()
                 return
+            if self.path == '/api/policies/upload':
+                self.upload_policy()
+                return
+            if self.path == '/api/leave/import/preview':
+                self.leave_import(False)
+                return
+            if self.path == '/api/leave/import/confirm':
+                self.leave_import(True)
+                return
             form = self.read_form()
             with closing(connect(self.server.database)) as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 data, cookie = self.update_account(db, form)
+            if POLICY_ITEM_PATH.fullmatch(self.path):
+                self.server.policy_worker.wake.set()
             self.send_json(data, cookie=cookie)
-        except RequestError as error:
+        except (RequestError, policies.PolicyError, leave.LeaveError) as error:
             self.send_json({'error': str(error)}, error.status)
         except sqlite3.Error:
             self.log_error('数据库操作失败')
             self.send_json({'error': '暂时无法保存，请稍后重试。'}, 500)
+
+    def leave_import(self, confirming):
+        with closing(connect(self.server.database)) as db:
+            self.require_user(db, EMPLOYEE_MANAGERS)
+        content = leave.read_csv_upload(self.headers, self.rfile)
+        with closing(connect(self.server.database)) as db, db:
+            db.execute('BEGIN IMMEDIATE' if confirming else 'BEGIN')
+            actor = self.require_user(db, EMPLOYEE_MANAGERS)
+            rows = leave.preview(db, content)
+            token = leave.import_token(actor, content, rows)
+            if confirming:
+                supplied = self.headers.get('X-Onboard-Leave-Preview', '')
+                if not re.fullmatch('[a-f0-9]{64}', supplied):
+                    raise leave.LeaveError(400, '请先重新预览此文件，再确认导入。')
+                if not hmac.compare_digest(supplied, token):
+                    raise leave.LeaveError(409, '文件或余额已发生变化，请重新预览。')
+                result = leave.import_balances(db, rows, actor['id'])
+            else:
+                result = {'previewToken': token, 'passed': sum(not row['errors'] for row in rows),
+                          'failed': sum(bool(row['errors']) for row in rows)}
+        self.send_json({**result, 'rows': rows})
+
+    def get_policy(self, document_id, action, *, employee_center=False):
+        with closing(connect(self.server.database)) as db, db:
+            db.execute('BEGIN')
+            roles = {EMPLOYEE} if employee_center else POLICY_ROLES if action is None else None
+            user = self.require_user(db, roles)
+            if action not in (None, 'original'):
+                raise RequestError(404, '没有找到这个页面。')
+            if employee_center or user['role'] not in POLICY_ROLES:
+                document = policies.visible_policy(db, user['department'], document_id, preview=action is None)
+            else:
+                document = policies.get(db, document_id, preview=action is None)
+            if action is None:
+                content = None
+            else:
+                content = policies.original(db, document_id)
+        if action is None:
+            self.send_json(document)
+        else:
+            self.send_data(content, 'application/octet-stream', attachment=document['filename'])
+
+    def upload_policy(self):
+        with closing(connect(self.server.database)) as db:
+            self.require_user(db, POLICY_ROLES)
+        fields, filename, content = policies.read_upload(self.headers, self.rfile)
+        with closing(connect(self.server.database)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self.require_user(db, POLICY_ROLES)
+            document_id = policies.insert(db, fields, filename, content)
+        self.server.policy_worker.wake.set()
+        self.send_json({'id': document_id, 'status': 'queued'}, status=201)
 
     def import_employees(self):
         confirming = self.path == IMPORT_CONFIRM
@@ -460,6 +572,15 @@ class OnboardHandler(BaseHTTPRequestHandler):
         self.send_json({**result, 'rows': rows})
 
     def update_account(self, db, form):
+        if self.path == '/api/leave/adjust':
+            actor = self.require_user(db, EMPLOYEE_MANAGERS)
+            leave.adjust(db, form, actor['id'])
+            return {}, None
+        match = POLICY_ITEM_PATH.fullmatch(self.path)
+        if match and match[2] in {'retry', 'publish', 'archive'}:
+            self.require_user(db, POLICY_ROLES)
+            policies.transition(db, int(match[1]), match[2])
+            return {}, None
         if self.path in ('/api/employees', '/api/employees/edit'):
             return self.save_employee(db, form), None
         if self.path == '/api/organization/departments':
@@ -611,6 +732,7 @@ def main():
     with server:
         initialize(database)
         server.database = database
+        server.policy_worker = policies.PolicyWorker(database, connect)
         server.host = f'{ADDRESS}:{server.server_port}'
         url = f'http://{server.host}/'
         print(f'初见 Onboard 已启动，请在浏览器打开 {url}', flush=True)
@@ -620,6 +742,8 @@ def main():
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            server.policy_worker.close()
 
 
 if __name__ == '__main__':

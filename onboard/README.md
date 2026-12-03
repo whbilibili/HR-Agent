@@ -25,3 +25,17 @@ python3.12 manage_accounts.py enable demo-employee
 界面使用项目内的 Bootstrap 5.3.8。新增页面复用同一套按钮、表单、卡片、表格、状态标签和弹窗。深蓝主色、浅色背景、边框及键盘焦点颜色由 `styles.css` 的主题变量统一设置。每个页面优先标出一个主要操作，状态同时使用颜色和文字。
 
 Bootstrap 发布文件和 MIT 许可位于 `vendor/bootstrap/`。双击启动后即可在本机加载组件。
+
+## 制度知识库
+
+HR 管理员和系统管理员可上传制度、检查文字和表格、发布、下架，以及重试失败的解析。可选失效日期当天仍有效。员工下载原件时，系统会重新校验登录、发布状态、有效期和所属部门。
+
+文本和 `.docx` 由本机直接解析。PDF 需要先在 `onboard` 目录运行下列命令安装解析组件，再重试失败的记录。Windows 可用 `py -3.12` 替换 `python3.12`。
+
+```shell
+python3.12 -m pip install --target .data/policy-deps -r requirements.txt
+```
+
+扫描件需要先做文字识别。旧版 `.doc` 需要 LibreOffice 命令行工具或 macOS 自带的文档转换工具，也可先在 Word 中另存为 `.docx`。
+
+员工从侧栏「制度中心」查看适用于本人部门的有效制度。列表、正文、原件下载统一调用 `policies.visible_policies()`，后续问答检索可调用同一函数并传入 `preview=True` 读取有权限的正文。

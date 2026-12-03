@@ -2,6 +2,9 @@ const app = document.getElementById('app');
 const notice = document.getElementById('notice');
 const employeesPage = '/admin/employees';
 const organizationPage = '/organization';
+const policyPage = '/admin/policies';
+const policyCenterPage = '/employee/policies';
+const leavePage = '/admin/leave';
 
 const brand = `
   <div class="brand-lockup">
@@ -16,10 +19,11 @@ function escapeHtml(value) {
 
 async function request(path, form, extraHeaders = {}) {
   const upload = form instanceof File;
+  const multipart = form instanceof FormData;
   const response = await fetch(path, form === undefined ? {} : {
     method: 'POST',
-    headers: { 'Content-Type': upload ? 'text/csv' : 'application/json', ...extraHeaders },
-    body: upload ? form : JSON.stringify(form),
+    headers: multipart ? extraHeaders : { 'Content-Type': upload ? 'text/csv' : 'application/json', ...extraHeaders },
+    body: upload || multipart ? form : JSON.stringify(form),
   }).catch(() => {
     throw new Error('无法连接到初见 Onboard，请确认网站已启动后再试。');
   });
@@ -220,6 +224,9 @@ function renderLogin() {
 function openWorkspace(user) {
   const path = window.location.pathname;
   if (path === user.home || path === organizationPage ||
+      (path === policyPage && user.canManagePolicies) ||
+      (path === policyCenterPage && user.home === '/employee') ||
+      (path === leavePage && user.canManageLeave) ||
       (path === employeesPage && user.canManageEmployees)) renderWorkspace(user);
   else window.location.replace(user.home);
 }
@@ -228,21 +235,36 @@ function renderWorkspace(user) {
   const name = escapeHtml(user.name);
   const showingEmployees = window.location.pathname === employeesPage;
   const showingOrganization = window.location.pathname === organizationPage;
-  const title = showingEmployees ? '员工管理' : (showingOrganization ? '组织架构' : '工作概览');
+  const showingPolicies = window.location.pathname === policyPage;
+  const showingPolicyCenter = window.location.pathname === policyCenterPage;
+  const showingLeave = window.location.pathname === leavePage;
+  const title = showingLeave ? '年假管理' : showingPolicyCenter ? '制度中心' : showingPolicies ? '制度知识库' : showingEmployees ? '员工管理' : showingOrganization ? '组织架构' : '工作概览';
   render(`
     <div class="workspace">
       <aside class="sidebar">
         ${brand}
         <nav class="nav nav-pills" aria-label="主导航">
-          <a class="nav-link"${showingEmployees || showingOrganization ? '' : ' aria-current="page"'} href="${escapeHtml(user.home)}">
+          <a class="nav-link"${window.location.pathname === user.home ? ' aria-current="page"' : ''} href="${escapeHtml(user.home)}">
             <span class="nav-icon" aria-hidden="true"></span>工作概览
           </a>
+          ${user.home === '/employee' ? `
+            <a class="nav-link"${showingPolicyCenter ? ' aria-current="page"' : ''} href="${policyCenterPage}">
+              <span class="org-nav-icon" aria-hidden="true"></span>制度中心
+            </a>` : ''}
           <a class="nav-link"${showingOrganization ? ' aria-current="page"' : ''} href="${organizationPage}">
             <span class="org-nav-icon" aria-hidden="true"></span>组织架构
           </a>
           ${user.canManageEmployees ? `
             <a class="nav-link"${showingEmployees ? ' aria-current="page"' : ''} href="${employeesPage}">
               <span class="staff-nav-icon" aria-hidden="true"></span>员工管理
+            </a>` : ''}
+          ${user.canManagePolicies ? `
+            <a class="nav-link"${showingPolicies ? ' aria-current="page"' : ''} href="${policyPage}">
+              <span class="org-nav-icon" aria-hidden="true"></span>制度知识库
+            </a>` : ''}
+          ${user.canManageLeave ? `
+            <a class="nav-link"${showingLeave ? ' aria-current="page"' : ''} href="${leavePage}">
+              <span class="org-nav-icon" aria-hidden="true"></span>年假管理
             </a>` : ''}
         </nav>
         <div class="user-card">
@@ -263,8 +285,14 @@ function renderWorkspace(user) {
         </div>
       </aside>
       <main class="main-content">
-        <header class="topbar${showingEmployees || showingOrganization ? ' staff-topbar' : ''}">
+        <header class="topbar${showingEmployees || showingOrganization || showingPolicies || showingLeave ? ' staff-topbar' : ''}"
+          ${showingLeave ? 'data-leave-page="true"' : ''}>
           <h1>${title}</h1>
+          ${showingPolicies ? '<button class="btn btn-primary" id="upload-policy" type="button" disabled><span aria-hidden="true">＋</span> 上传制度</button>' : ''}
+          ${showingLeave ? `<div class="staff-actions">
+            <button class="btn btn-outline-secondary" id="import-leave" type="button">导入余额</button>
+            <button class="btn btn-primary" id="adjust-leave" type="button" disabled><span aria-hidden="true">＋</span> 调整年假</button>
+          </div>` : ''}
           ${showingEmployees ? `
             <div class="staff-actions">
               <button class="btn btn-outline-secondary" id="import-employees" type="button" disabled>批量导入</button>
@@ -276,7 +304,13 @@ function renderWorkspace(user) {
               <button class="btn btn-primary" id="add-department" type="button"><span aria-hidden="true">＋</span> 新增部门</button>
             </div>` : ''}
         </header>
-        ${showingEmployees
+        ${showingPolicyCenter
+          ? '<section class="content-area" id="policy-center" aria-label="员工制度"></section>'
+          : showingLeave
+          ? '<section class="content-area leave-content" id="leave-content" aria-label="年假余额"></section>'
+          : showingPolicies
+          ? '<section class="content-area policy-content" id="policy-content" aria-label="制度列表"></section>'
+          : showingEmployees
           ? '<section class="content-area staff-content" id="staff-content" aria-label="员工列表" aria-busy="true"><p role="status">正在加载员工列表…</p></section>'
           : showingOrganization
           ? '<section class="content-area org-content" id="org-content" aria-label="公司部门与成员" aria-busy="true"><p role="status">正在加载组织架构…</p></section>'
@@ -296,6 +330,9 @@ function renderWorkspace(user) {
     }
   });
   if (showingEmployees) loadEmployees();
+  if (showingPolicies) mountPolicyLibrary();
+  if (showingPolicyCenter) mountPolicyCenter(user);
+  if (showingLeave) mountLeaveManagement();
   if (showingOrganization) {
     loadOrganization();
     document.getElementById('add-department')?.addEventListener('click', openDepartmentDialog);
