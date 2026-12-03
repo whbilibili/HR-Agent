@@ -665,6 +665,169 @@ button:disabled { opacity: .65; cursor: wait; }
 }
 .notice:empty { display: none; }
 
+/* Product polish: a compact Bootstrap-style enterprise system with clearer hierarchy. */
+:root {
+  --navy: #10233f;
+  --navy-deep: #0a1830;
+  --ink: #172b49;
+  --muted: #62728a;
+  --line: #d9e2ee;
+  --canvas: #f5f7fb;
+  --surface: #ffffff;
+  --blue: #2563b8;
+  --blue-dark: #194f99;
+  --blue-soft: #eaf2ff;
+  --focus: #5795e8;
+  --card-shadow: 0 8px 24px rgba(22, 49, 84, .06), 0 1px 2px rgba(22, 49, 84, .05);
+  --page-gutter: clamp(22px, 3.8vw, 54px);
+  --bs-body-font-family: "Avenir Next", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --bs-body-color: var(--ink);
+  --bs-body-bg: var(--canvas);
+  --bs-border-color: var(--line);
+  --bs-primary: var(--blue);
+  --bs-primary-rgb: 37, 99, 184;
+  --bs-link-color: var(--blue);
+  --bs-link-hover-color: var(--blue-dark);
+  --bs-focus-ring-color: rgba(87, 149, 232, .24);
+}
+
+body {
+  color: var(--ink);
+  letter-spacing: .005em;
+  text-rendering: optimizeLegibility;
+}
+
+.brand-lockup { gap: 11px; }
+.brand-name { font-size: 16px; letter-spacing: .09em; }
+.brand-mark { border-radius: 11px; box-shadow: 0 6px 16px rgba(81, 145, 220, .24); }
+
+.setup-shell,
+.login-brand {
+  background:
+    radial-gradient(circle at 85% 12%, rgba(55, 126, 211, .3), transparent 42%),
+    linear-gradient(145deg, #0a1830, #153b6c);
+}
+
+.setup-card h1,
+.login-card h2,
+.topbar h1,
+.login-message h1 { font-weight: 700; letter-spacing: -.035em; }
+
+.setup-panel,
+.login-card { border-radius: 16px; box-shadow: 0 18px 48px rgba(10, 30, 60, .1); }
+
+.form-field .form-label { color: #304866; font-weight: 650; }
+.form-field :is(.form-control, .form-select) {
+  min-height: 46px;
+  border-radius: 8px;
+  border-color: #c9d6e6;
+  color: var(--ink);
+  background-color: #fcfdff;
+}
+.form-field textarea.form-control { min-height: auto; }
+.form-field :is(.form-control, .form-select)::placeholder { color: #8997aa; }
+.form-field :is(.form-control, .form-select):hover { border-color: #aebfd4; }
+.form-field :is(.form-control, .form-select):focus { border-color: var(--focus); box-shadow: 0 0 0 4px var(--bs-focus-ring-color); }
+
+.btn {
+  --bs-btn-font-weight: 650;
+  --bs-btn-border-radius: .5rem;
+  letter-spacing: .01em;
+  transition: transform .18s ease, box-shadow .18s ease, background-color .18s ease, border-color .18s ease;
+}
+.btn:not(:disabled):hover { transform: translateY(-1px); }
+.btn-primary {
+  --bs-btn-bg: var(--blue);
+  --bs-btn-border-color: var(--blue);
+  --bs-btn-hover-bg: var(--blue-dark);
+  --bs-btn-hover-border-color: var(--blue-dark);
+  --bs-btn-active-bg: #16427d;
+  --bs-btn-active-border-color: #16427d;
+  box-shadow: 0 5px 12px rgba(37, 99, 184, .18);
+}
+.btn-primary:not(:disabled):hover { box-shadow: 0 7px 16px rgba(37, 99, 184, .25); }
+.btn-outline-primary { --bs-btn-border-color: #b7cce8; }
+.btn-outline-secondary { --bs-btn-border-color: #bdcadd; }
+
+.workspace { grid-template-columns: 248px minmax(0, 1fr); background: var(--canvas); }
+.sidebar {
+  gap: 34px;
+  padding: 28px 16px 16px;
+  background: linear-gradient(170deg, #17355e 0%, var(--navy) 55%, #0d1e38 100%);
+  box-shadow: 8px 0 24px rgba(10, 29, 54, .06);
+}
+.sidebar .brand-lockup { margin-inline: 10px; }
+.sidebar .nav-link {
+  min-height: 46px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  font-size: 14px;
+  transition: background-color .18s ease, color .18s ease, transform .18s ease;
+}
+.sidebar .nav-link:hover { background: rgba(100, 160, 231, .18); transform: translateX(2px); }
+.sidebar .nav-link[aria-current="page"] {
+  background: linear-gradient(90deg, rgba(83, 145, 224, .38), rgba(65, 115, 189, .22));
+  box-shadow: inset 3px 0 #a9d1ff, 0 5px 12px rgba(4, 16, 34, .12);
+}
+.user-card { border-color: rgba(147, 185, 229, .24); border-radius: 14px; background: rgba(34, 66, 111, .64); box-shadow: 0 10px 22px rgba(3, 14, 30, .16); }
+.user-actions { gap: 7px; }
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  min-height: 80px;
+  padding: 18px var(--page-gutter);
+  background: rgba(255, 255, 255, .94);
+  box-shadow: 0 1px 0 rgba(31, 55, 88, .05), 0 8px 24px rgba(34, 62, 99, .04);
+  backdrop-filter: blur(12px);
+}
+.topbar h1 { font-size: clamp(22px, 2.15vw, 29px); }
+.content-area { padding-block: clamp(28px, 3.5vw, 48px); }
+.welcome-card,
+.org-company,
+.policy-center-hero {
+  border-radius: 18px;
+  box-shadow: 0 12px 28px rgba(20, 54, 94, .12);
+}
+.welcome-card { min-height: 230px; background: linear-gradient(120deg, #123157, #26629c); }
+.welcome-card p { font-size: clamp(21px, 3vw, 32px); line-height: 1.4; }
+
+.staff-card,
+.org-department,
+.policy-center-card { border-radius: 16px; box-shadow: var(--card-shadow); }
+.staff-count,
+.leave-table-title { padding: 17px 22px; }
+.staff-table { font-size: 14px; }
+.staff-table th, .staff-table td { padding: 15px 18px; }
+.staff-table thead th { background: #f7f9fc; font-weight: 650; letter-spacing: .02em; }
+.staff-table tbody tr { transition: background-color .16s ease; }
+.staff-table tbody tr:hover { --bs-table-hover-bg: #f7faff; }
+
+.org-company { padding: 24px 26px; background: linear-gradient(115deg, #123157, #24639b); }
+.org-departments { gap: 18px; margin-top: 22px; }
+.org-department header { padding: 16px 18px; background: #f8faff; }
+.org-members { gap: 11px; padding: 16px 18px; }
+
+.policy-toolbar { gap: 20px; padding: 20px 22px; }
+.policy-center-filters { margin-block: 26px 20px; }
+.policy-center-grid { gap: 18px; }
+.policy-center-card { padding: 19px; }
+.policy-center-card:hover { border-color: #bdd0e8; box-shadow: 0 12px 28px rgba(24, 60, 105, .1); }
+.policy-file-icon { background: var(--blue-soft); }
+
+.modal { --bs-modal-border-radius: 16px; --bs-modal-header-padding: 1.1rem 1.4rem; --bs-modal-padding: 1.4rem; }
+.modal-content { box-shadow: 0 22px 60px rgba(7, 25, 51, .2); }
+.modal-title { font-size: 20px; }
+.notice { border: 1px solid rgba(164, 200, 241, .18); border-radius: 10px; box-shadow: 0 12px 28px rgba(7, 25, 51, .2); }
+
+@media (max-width: 760px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { box-shadow: 0 4px 14px rgba(9, 28, 54, .12); }
+  .topbar { position: static; min-height: 68px; }
+  .content-area { padding-block: 22px; }
+}
+
 @media (max-width: 760px) {
   .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .sidebar { position: static; height: auto; gap: 10px; padding: 13px 14px; overflow: visible; }
